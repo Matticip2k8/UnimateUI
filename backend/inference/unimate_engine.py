@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -305,6 +306,17 @@ class RealUniMateEngine(InferenceEngine):
                         "Switch UNIMATE_PRECISION to fp16.",
                         "Click Clear VRAM in the GPU status popover.",
                         "Try a smaller checkpoint (unimate_mixamo_f60_v2 or unimate_truebones_f60_v2).",
+                    ],
+                )
+            missing_match = re.search(r"ModuleNotFoundError:\s+No module named ['\"]([^'\"]+)['\"]", detail)
+            if missing_match:
+                missing_pkg = missing_match.group(1)
+                raise MissingDependencyError(
+                    f"Missing Python dependency '{missing_pkg}' required by UniMate inference.",
+                    recovery_hints=[
+                        "Run: pip install -r backend/requirements-unimate-colab.txt",
+                        f"Or install directly: pip install {missing_pkg}",
+                        "In Colab, re-run Cell 4 with ENABLE_REAL_UNIMATE=True and restart Cell 5.",
                     ],
                 )
             raise RuntimeError(f"UniMate sampler exited with code {proc.returncode}: {detail[-600:]}")
