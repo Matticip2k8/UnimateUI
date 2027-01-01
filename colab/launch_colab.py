@@ -13,9 +13,11 @@ from __future__ import annotations
 import argparse
 import inspect
 import os
+import platform
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -70,9 +72,56 @@ def _start_gradio_tunnel(port: int) -> str:
         kwargs["share_token"] = share_token
     if "share_server_address" in params:
         kwargs["share_server_address"] = None
+    if "share_server_tls_certificate" in params:
+        kwargs["share_server_tls_certificate"] = None
 
     tunnel_url = fn(**kwargs)
     return str(tunnel_url)
+
+
+def _ensure_cloudflared() -> str:
+    """Locate cloudflared on PATH or auto-download the official Linux binary (for Colab)."""
+    existing = shutil.which("cloudflared")
+    if existing:
+        return existing
+
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError(
+            "cloudflared binary not found on PATH. Install it (e.g. `brew install cloudflared`) "
+            "or choose another tunnel provider."
+        )
+
+    machine = platform.machine().lower()
+    if machine in {"x86_64", "amd64"}:
+        arch = "amd64"
+    elif machine in {"aarch64", "arm64"}:
+        arch = "arm64"
+    else:
+        raise RuntimeError(f"Unsupported Linux architecture '{machine}' for cloudflared auto-install.")
+
+    url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{arch}"
+    target = Path("/usr/local/bin/cloudflared")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        test_write = target.parent / ".cloudflared_write_test"
+        test_write.touch()
+        test_write.unlink()
+    except OSError:
+        target = Path.home() / ".local" / "bin" / "cloudflared"
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+    print(f"[tunnel] cloudflared not found — downloading official binary to {target} ...", flush=True)
+    tmp_target = target.with_suffix(".tmp")
+    try:
+        urllib.request.urlretrieve(url, tmp_target)
+        tmp_target.chmod(tmp_target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        tmp_target.replace(target)
+    except Exception as exc:
+        if tmp_target.exists():
+            tmp_target.unlink()
+        raise RuntimeError(f"Failed to download cloudflared from {url}: {exc}") from exc
+
+    return str(target)
 
 
 def _start_ngrok_tunnel(port: int) -> str:
@@ -91,6 +140,14 @@ def _start_ngrok_tunnel(port: int) -> str:
     return str(public_tunnel.public_url)
 
 
+def _drain_stream(stream) -> None:
+    try:
+        for _ in stream:
+            pass
+    except Exception:
+        pass
+
+
 def _start_subprocess_tunnel(cmd: list[str], url_regex: str) -> tuple[str, subprocess.Popen[str]]:
     proc = subprocess.Popen(
         cmd,
@@ -101,16 +158,29 @@ def _start_subprocess_tunnel(cmd: list[str], url_regex: str) -> tuple[str, subpr
     )
     pattern = re.compile(url_regex)
     assert proc.stdout is not None
-    deadline = time.monotonic() + 30.0
+    deadline = time.monotonic() + 35.0
+    recent_lines: list[str] = []
     for line in proc.stdout:
-        print(f"[tunnel] {line.rstrip()}", flush=True)
-        match = pattern.search(line)
+        cleaned = line.rstrip()
+        recent_lines.append(cleaned)
+        if len(recent_lines) > 20:
+            recent_lines.pop(0)
+        print(f"[tunnel] {cleaned}", flush=True)
+        match = pattern.search(cleaned)
         if match:
+            # Keep draining stdout in background so the OS pipe buffer never stalls the tunnel
+            threading.Thread(
+                target=_drain_stream,
+                args=(proc.stdout,),
+                name="unimate-tunnel-drain",
+                daemon=True,
+            ).start()
             return match.group(0), proc
         if time.monotonic() > deadline:
             break
     proc.terminate()
-    raise RuntimeError(f"Timed out waiting for tunnel URL from: {' '.join(cmd)}")
+    tail = "\n".join(recent_lines[-8:])
+    raise RuntimeError(f"Timed out waiting for tunnel URL from: {' '.join(cmd)}\n{tail}")
 
 
 def launch(args: argparse.Namespace) -> None:
@@ -162,10 +232,9 @@ def launch(args: argparse.Namespace) -> None:
         elif args.tunnel == "ngrok":
             public_url = _start_ngrok_tunnel(args.port)
         elif args.tunnel == "cloudflared":
-            if shutil.which("cloudflared") is None:
-                raise RuntimeError("cloudflared binary not found on PATH.")
+            cloudflared_bin = _ensure_cloudflared()
             public_url, tunnel_proc = _start_subprocess_tunnel(
-                ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{args.port}"],
+                [cloudflared_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{args.port}"],
                 r"https://[a-zA-Z0-9-]+\.trycloudflare\.com",
             )
         elif args.tunnel == "localtunnel":
