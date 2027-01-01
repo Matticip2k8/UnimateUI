@@ -11,6 +11,7 @@ import json
 import math
 import os
 import threading
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -22,7 +23,6 @@ MODELS = [
 RIGS = [
     {"id": "humanoid", "label": "Humanoid", "hint": "SMPL 22"},
     {"id": "mixamo", "label": "Mixamo", "hint": "65 bones"},
-    {"id": "custom", "label": "Custom", "hint": "imported"},
 ]
 
 PARENTS = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19]
@@ -123,6 +123,39 @@ def demo_motion(prompt, frames=60):
     return [[(x, y + dy, z) for x, y, z in fr] for fr in seq]
 
 
+# ─────────────────────────── progress state ───────────────────────────
+_prog_lock = threading.Lock()
+_prog = {"active": False, "stage": "", "pct": 0.0, "eta": None, "t0": 0.0, "last_duration": None, "error": None}
+
+
+def set_progress(stage, pct=None, eta=None):
+    """Report live generation stage/progress (0..100) to the UI polling /api/progress."""
+    with _prog_lock:
+        _prog["stage"] = str(stage)
+        if pct is not None:
+            _prog["pct"] = float(pct)
+        if eta is not None:
+            _prog["eta"] = float(eta)
+
+
+def get_progress():
+    with _prog_lock:
+        now = time.perf_counter()
+        elapsed = (now - _prog["t0"]) if _prog["active"] and _prog["t0"] else 0.0
+        est = _prog["last_duration"] or (15.0 if DEVICE and DEVICE != "CPU" else 0.8)
+        eta = _prog["eta"]
+        if eta is None and _prog["active"]:
+            eta = max(0.0, est - elapsed)
+        return {
+            "active": _prog["active"],
+            "stage": _prog["stage"],
+            "pct": _prog["pct"],
+            "elapsed": round(elapsed, 2),
+            "eta": round(eta, 2) if eta is not None else None,
+            "error": _prog["error"],
+        }
+
+
 # ─────────────────────────── HTTP ───────────────────────────
 def _device():
     try:
@@ -149,17 +182,27 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path.rstrip("/").endswith("/api/health"):
-            return self._json({"ok": True, "device": DEVICE, "models": MODELS, "rigs": RIGS})
+        p = self.path.split("?", 1)[0].rstrip("/")
+        if p.endswith("/api/health"):
+            with _prog_lock:
+                est = _prog["last_duration"] or (15.0 if DEVICE and DEVICE != "CPU" else 0.8)
+            return self._json({"ok": True, "device": DEVICE, "models": MODELS, "rigs": RIGS, "estimated_seconds": round(est, 2)})
+        if p.endswith("/api/progress"):
+            return self._json(get_progress())
         return super().do_GET()
 
     def do_POST(self):
-        if not self.path.rstrip("/").endswith("/api/generate"):
+        if not self.path.split("?", 1)[0].rstrip("/").endswith("/api/generate"):
             return self.send_error(404)
+        t0 = time.perf_counter()
+        with _prog_lock:
+            _prog.update(active=True, stage="Preparing prompt…", pct=6.0, eta=None, t0=t0, error=None)
         try:
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
             fps, frames = int(req.get("fps", 30)), int(req.get("frames", 60))
+            set_progress("Generating 3D motion…", 20.0)
             out = generate_motion(req.get("prompt", ""), req.get("model"), req.get("rig"), frames=frames, fps=fps)
+            set_progress("Formatting joint data…", 94.0, eta=0.3)
             parents = PARENTS
             if isinstance(out, dict):
                 parents = list(out.get("parents", PARENTS))
@@ -168,9 +211,20 @@ class Handler(SimpleHTTPRequestHandler):
             if hasattr(out, "tolist"):
                 out = out.tolist()
             joints = [[[round(float(v), 4) for v in j] for j in fr] for fr in out]
-            self._json({"fps": fps, "frames": len(joints), "parents": parents, "joints": joints})
+            dur = time.perf_counter() - t0
+            with _prog_lock:
+                _prog.update(active=False, stage="Done", pct=100.0, eta=0.0, last_duration=dur)
+            self._json({"fps": fps, "frames": len(joints), "parents": parents, "joints": joints, "duration": round(dur, 2)})
+        except ValueError as e:
+            msg = str(e)
+            with _prog_lock:
+                _prog.update(active=False, stage="", pct=0.0, eta=None, error=msg)
+            self._json({"error": msg}, 400)
         except Exception as e:
-            self._json({"error": f"{type(e).__name__}: {e}"}, 500)
+            msg = f"{type(e).__name__}: {e}"
+            with _prog_lock:
+                _prog.update(active=False, stage="", pct=0.0, eta=None, error=msg)
+            self._json({"error": msg}, 500)
 
 
 DEVICE = _device()
@@ -234,6 +288,11 @@ def colab_tunnel(port=8000, timeout=30):
             break
 
     if url:
+        # Keep draining stdout in background so cloudflared never stalls on a full pipe
+        def _drain():
+            for _ in proc.stdout:
+                pass
+        threading.Thread(target=_drain, daemon=True).start()
         print(f"\n✅ UnimateUI is LIVE:\n   {url}\n")
         try:
             from IPython.display import HTML, display
