@@ -1,0 +1,192 @@
+"""UniMate UI server — Python stdlib only (no Gradio/Streamlit overhead).
+
+    python server.py            # local:  http://localhost:8000
+    import server; server.colab()   # Colab: opens the UI in an output iframe
+
+Plug your model in by replacing `generate_motion` (or assigning server.generate_motion = fn).
+It must return joint positions shaped [T][22][3] (metres, Y-up, facing +Z, SMPL/HumanML3D order).
+numpy arrays / torch tensors (.cpu()) are accepted.
+"""
+import json
+import math
+import os
+import threading
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+MODELS = [
+    {"id": "unimate-2.5-fast", "label": "UniMate 2.5 Fast", "hint": "T4 · fp16"},
+    {"id": "unimate-2.5", "label": "UniMate 2.5", "hint": "quality"},
+]
+RIGS = [
+    {"id": "humanoid", "label": "Humanoid", "hint": "SMPL 22"},
+    {"id": "mixamo", "label": "Mixamo", "hint": "65 bones"},
+    {"id": "custom", "label": "Custom", "hint": "imported"},
+]
+
+PARENTS = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19]
+REST = [(0, .95, 0), (.09, .88, 0), (-.09, .88, 0), (0, 1.05, 0), (.1, .5, 0), (-.1, .5, 0), (0, 1.18, 0),
+        (.1, .08, -.02), (-.1, .08, -.02), (0, 1.3, 0), (.1, .02, .1), (-.1, .02, .1), (0, 1.48, 0),
+        (.07, 1.42, 0), (-.07, 1.42, 0), (0, 1.62, 0), (.18, 1.42, 0), (-.18, 1.42, 0),
+        (.2, 1.15, 0), (-.2, 1.15, 0), (.21, .9, .02), (-.21, .9, .02)]
+
+
+# ─────────────────────────── model hook ───────────────────────────
+def generate_motion(prompt, model="unimate-2.5-fast", rig="humanoid", frames=60, fps=20):
+    """Replace with real UniMate inference, e.g.
+        with torch.inference_mode(), torch.autocast('cuda', torch.float16):
+            return net.sample(prompt, frames)      # (T, 22, 3)
+    """
+    return demo_motion(prompt, frames)
+
+
+# ─────────────────── procedural placeholder (FK) ───────────────────
+def _rx(a):
+    c, s = math.cos(a), math.sin(a)
+    return ((1, 0, 0), (0, c, -s), (0, s, c))
+
+
+def _rz(a):
+    c, s = math.cos(a), math.sin(a)
+    return ((c, -s, 0), (s, c, 0), (0, 0, 1))
+
+
+def _mm(A, B):
+    return tuple(tuple(sum(A[i][k] * B[k][j] for k in range(3)) for j in range(3)) for i in range(3))
+
+
+def _mv(A, v):
+    return tuple(sum(A[i][k] * v[k] for k in range(3)) for i in range(3))
+
+
+OFF = [REST[i] if p < 0 else tuple(REST[i][k] - REST[p][k] for k in range(3)) for i, p in enumerate(PARENTS)]
+
+
+def _fk(root, rot):
+    R, P = [None] * 22, [None] * 22
+    for i, p in enumerate(PARENTS):
+        rx, rz = rot.get(i, (0, 0))
+        L = _mm(_rz(rz), _rx(rx))
+        if p < 0:
+            R[i], P[i] = L, root
+        else:
+            R[i] = _mm(R[p], L)
+            o = _mv(R[p], OFF[i])
+            P[i] = (P[p][0] + o[0], P[p][1] + o[1], P[p][2] + o[2])
+    return P
+
+
+def _pose(kind, f, n):
+    sin, cos, pi = math.sin, math.cos, math.pi
+    if kind in ("walk", "run"):
+        run = kind == "run"
+        p = 2 * pi * f / (n / (3 if run else 2))
+        s, A = sin(p), (0.8 if run else 0.45)
+        rot = {1: (-A * s, 0), 2: (A * s, 0),
+               4: (0.15 + (1.3 if run else .6) * max(0, sin(p + 1.2)), 0),
+               5: (0.15 + (1.3 if run else .6) * max(0, sin(p + 1.2 + pi)), 0),
+               3: (0.2 if run else 0.03, 0),
+               16: ((.7 if run else .35) * s, .08), 17: (-(.7 if run else .35) * s, -.08),
+               18: (-1.3 if run else -.25, 0), 19: (-1.3 if run else -.25, 0)}
+        z = -0.9 + (2.2 if run else 1.6) * f / n
+        return (0, .95 + (.05 if run else .025) * cos(2 * p), z), rot
+    if kind == "wave":
+        p = 2 * pi * f / n
+        rot = {17: (0, -2.5), 19: (0, -.3 - .45 * sin(3 * p)), 16: (0, .08), 18: (-.1, 0), 12: (0, .08 * sin(p))}
+        return (.02 * sin(p), .95, 0), rot
+    if kind == "jump":
+        u = (f % (n // 2)) / (n // 2)
+        c = sin(pi * u / .3) if u < .3 else (.7 * sin(pi * (u - .7) / .3) if u >= .7 else 0)
+        a = sin(pi * (u - .3) / .4) if .3 <= u < .7 else 0
+        rot = {1: (-.9 * c, .04), 2: (-.9 * c, -.04), 4: (1.6 * c, 0), 5: (1.6 * c, 0),
+               7: (-.7 * c, 0), 8: (-.7 * c, 0), 3: (.35 * c, 0),
+               16: (.6 * c - 2.6 * a, .1), 17: (.6 * c - 2.6 * a, -.1), 18: (-.3, 0), 19: (-.3, 0)}
+        return (0, .95 - .24 * c + .45 * a, 0), rot
+    # idle / dance
+    p = 2 * pi * f / n * 2
+    s = sin(p)
+    rot = {3: (0, -.08 * s), 9: (.05 * sin(2 * p), 0), 12: (.1 * sin(2 * p), 0),
+           16: (.3 * s, .35 + .25 * sin(2 * p)), 17: (-.3 * s, -.35 - .25 * sin(2 * p)),
+           18: (-.6, 0), 19: (-.6, 0),
+           1: (-.2 * max(0, s), 0), 4: (.4 * max(0, s), 0), 2: (-.2 * max(0, -s), 0), 5: (.4 * max(0, -s), 0)}
+    return (.06 * s, .95 + .02 * cos(2 * p), 0), rot
+
+
+def demo_motion(prompt, frames=60):
+    t = prompt.lower()
+    kind = next((k for k, words in (("wave", ("wave", "hello", "greet", "hi ")), ("run", ("run", "jog", "sprint")),
+                                    ("walk", ("walk", "step", "stroll")), ("jump", ("jump", "hop", "leap")))
+                 if any(w in t for w in words)), "dance")
+    seq = [_fk(*_pose(kind, f, frames)) for f in range(frames)]
+    dy = .02 - min(j[1] for fr in seq for j in (fr[7], fr[8], fr[10], fr[11]))
+    return [[(x, y + dy, z) for x, y, z in fr] for fr in seq]
+
+
+# ─────────────────────────── HTTP ───────────────────────────
+def _device():
+    try:
+        import torch
+        return torch.cuda.get_device_name(0).replace("NVIDIA ", "").split()[0] if torch.cuda.is_available() else "CPU"
+    except Exception:
+        return ""
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *a, **k):
+        super().__init__(*a, directory=ROOT, **k)
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj, code=200):
+        data = json.dumps(obj, separators=(",", ":")).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.rstrip("/").endswith("/api/health"):
+            return self._json({"ok": True, "device": DEVICE, "models": MODELS, "rigs": RIGS})
+        return super().do_GET()
+
+    def do_POST(self):
+        if not self.path.rstrip("/").endswith("/api/generate"):
+            return self.send_error(404)
+        try:
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            fps, frames = int(req.get("fps", 20)), int(req.get("frames", 60))
+            out = generate_motion(req.get("prompt", ""), req.get("model"), req.get("rig"), frames=frames, fps=fps)
+            if hasattr(out, "tolist"):
+                out = out.tolist()
+            joints = [[[round(v, 4) for v in j] for j in fr] for fr in out]
+            self._json({"fps": fps, "frames": len(joints), "parents": PARENTS, "joints": joints})
+        except Exception as e:
+            self._json({"error": f"{type(e).__name__}: {e}"}, 500)
+
+
+DEVICE = _device()
+
+
+def serve(port=8000, background=False):
+    httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    if background:
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd
+    print(f"UniMate UI → http://localhost:{port}")
+    httpd.serve_forever()
+
+
+def colab(port=8000, height=760, window=False):
+    """Start in background and show the UI inside Colab (iframe) or in a new tab (window=True)."""
+    httpd = serve(port, background=True)
+    from google.colab import output
+    (output.serve_kernel_port_as_window(port) if window else output.serve_kernel_port_as_iframe(port, height=height))
+    return httpd
+
+
+if __name__ == "__main__":
+    serve(int(os.environ.get("PORT", 8000)))
