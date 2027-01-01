@@ -158,12 +158,17 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_error(404)
         try:
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-            fps, frames = int(req.get("fps", 20)), int(req.get("frames", 60))
+            fps, frames = int(req.get("fps", 30)), int(req.get("frames", 60))
             out = generate_motion(req.get("prompt", ""), req.get("model"), req.get("rig"), frames=frames, fps=fps)
+            parents = PARENTS
+            if isinstance(out, dict):
+                parents = list(out.get("parents", PARENTS))
+                fps = int(out.get("fps", fps))
+                out = out["joints"]
             if hasattr(out, "tolist"):
                 out = out.tolist()
-            joints = [[[round(v, 4) for v in j] for j in fr] for fr in out]
-            self._json({"fps": fps, "frames": len(joints), "parents": PARENTS, "joints": joints})
+            joints = [[[round(float(v), 4) for v in j] for j in fr] for fr in out]
+            self._json({"fps": fps, "frames": len(joints), "parents": parents, "joints": joints})
         except Exception as e:
             self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
@@ -181,11 +186,73 @@ def serve(port=8000, background=False):
 
 
 def colab(port=8000, height=760, window=False):
-    """Start in background and show the UI inside Colab (iframe) or in a new tab (window=True)."""
+    """Start in background and show the UI via Cloudflare Quick Tunnel (reliable in Colab)."""
+    return colab_tunnel(port=port)
+
+
+def colab_tunnel(port=8000, timeout=30):
+    """Start server + Cloudflare Quick Tunnel (trycloudflare.com) and print a clickable URL."""
+    import re
+    import shutil
+    import subprocess
+    import time
+    import urllib.request
+
     httpd = serve(port, background=True)
-    from google.colab import output
-    (output.serve_kernel_port_as_window(port) if window else output.serve_kernel_port_as_iframe(port, height=height))
-    return httpd
+    # Wait until local server responds
+    for _ in range(20):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1)
+            break
+        except Exception:
+            time.sleep(0.25)
+
+    cf = shutil.which("cloudflared") or "/usr/local/bin/cloudflared"
+    if not os.path.exists(cf):
+        print("Downloading cloudflared...")
+        urllib.request.urlretrieve(
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+            cf,
+        )
+        os.chmod(cf, 0o755)
+
+    proc = subprocess.Popen(
+        [cf, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    url = None
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
+        if m:
+            url = m.group(0)
+            break
+
+    if url:
+        print(f"\n✅ UnimateUI is LIVE:\n   {url}\n")
+        try:
+            from IPython.display import HTML, display
+            display(HTML(
+                f'<div style="padding:12px 16px;border-radius:12px;background:#0e1318;border:1px solid #2b3540;display:inline-block">'
+                f'<b style="color:#e8edf2">UnimateUI is live:</b> '
+                f'<a href="{url}" target="_blank" style="color:#86d6ff;font-size:15px;font-weight:600">{url}</a></div>'
+            ))
+        except Exception:
+            pass
+    else:
+        print("⚠️ Could not get trycloudflare URL. Trying Google Colab proxyPort...")
+        try:
+            from google.colab.output import eval_js
+            url = eval_js(f"google.colab.kernel.proxyPort({port})")
+            print(f"\n✅ UnimateUI (Colab proxy):\n   {url}\n")
+        except Exception as e:
+            print(f"Fallback failed: {e}")
+    return httpd, proc, url
 
 
 if __name__ == "__main__":

@@ -174,28 +174,51 @@ const blobTex = (() => { const c = document.createElement('canvas'); c.width = c
 const blob = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 1.1), new THREE.MeshBasicMaterial({ map: blobTex, transparent: true, depthWrite: false }));
 blob.rotation.x = -Math.PI / 2; blob.position.y = 0.003; scene.add(blob);
 
-/* ───────── built-in humanoid (SMPL-22 / HumanML3D joint order) — 4 instanced draw calls ───────── */
-const PARENTS = [-1,0,0,0,1,2,3,4,5,6,7,8,9,9,9,12,13,14,16,17,18,19];
-const N = PARENTS.length, S = N * 3;
+/* ───────── dynamic skeleton (defaults to built-in SMPL-22 humanoid) — 4 instanced draw calls ───────── */
+const DEFAULT_PARENTS = [-1,0,0,0,1,2,3,4,5,6,7,8,9,9,9,12,13,14,16,17,18,19];
+const DEFAULT_BR = [0,.085,.085,.12,.07,.07,.13,.05,.05,.14,.04,.04,.05,.06,.06,.05,.055,.055,.047,.047,.04,.04];
 const REST = new Float32Array([0,.95,0, .09,.88,0, -.09,.88,0, 0,1.05,0, .1,.5,0, -.1,.5,0, 0,1.18,0, .1,.08,-.02, -.1,.08,-.02,
   0,1.3,0, .1,.02,.1, -.1,.02,.1, 0,1.48,0, .07,1.42,0, -.07,1.42,0, 0,1.62,0, .18,1.42,0, -.18,1.42,0,
   .2,1.15,0, -.2,1.15,0, .21,.9,.02, -.21,.9,.02]);
-const BONES = PARENTS.map((p, i) => [p, i]).filter(b => b[0] >= 0);
-const BR = [0,.085,.085,.12,.07,.07,.13,.05,.05,.14,.04,.04,.05,.06,.06,.05,.055,.055,.047,.047,.04,.04]; // radius of bone ending at joint i
-const JR = new Float32Array(N); BONES.forEach(([p, c]) => { JR[p] = Math.max(JR[p], BR[c]); JR[c] = Math.max(JR[c], BR[c]); }); JR[15] = .11;
 
 const clayMat = new THREE.MeshStandardMaterial({ color: 0xa6afb8, roughness: .5, metalness: .05, transparent: true, opacity: .6 });
 const boneMat = new THREE.MeshBasicMaterial({ color: 0x86d6ff, depthTest: false, transparent: true });
 const jointMat = new THREE.MeshBasicMaterial({ color: 0xeaf8ff, depthTest: false, transparent: true });
-const inst = (geo, mat, n, order = 0) => { const m = new THREE.InstancedMesh(geo, mat, n);
+const inst = (geo, mat, n, order = 0) => { const m = new THREE.InstancedMesh(geo, mat, Math.max(1, n));
   m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); m.frustumCulled = false; m.renderOrder = order; return m; };
-const clayLimbs = inst(new THREE.CylinderGeometry(1, 1, 1, 14, 1, true), clayMat, BONES.length);
-const clayJoints = inst(new THREE.SphereGeometry(1, 18, 12), clayMat, N);
-const rigBones = inst(new THREE.CylinderGeometry(1, 1, 1, 6, 1, true), boneMat, BONES.length, 10);
-const rigJoints = inst(new THREE.SphereGeometry(1, 10, 8), jointMat, N, 11);
-const figure = new THREE.Group(); figure.add(clayLimbs, clayJoints, rigBones, rigJoints); scene.add(figure);
+const geoLimb = new THREE.CylinderGeometry(1, 1, 1, 14, 1, true);
+const geoJClay = new THREE.SphereGeometry(1, 18, 12);
+const geoBone = new THREE.CylinderGeometry(1, 1, 1, 6, 1, true);
+const geoJRig = new THREE.SphereGeometry(1, 10, 8);
+const figure = new THREE.Group(); scene.add(figure);
 
-const P = Array.from({ length: N }, () => new THREE.Vector3());
+let PARENTS = DEFAULT_PARENTS, N = PARENTS.length, S = N * 3, BONES = [], BR = [], JR = new Float32Array(0), P = [];
+let clayLimbs, clayJoints, rigBones, rigJoints, buf = new Float32Array(S), baseRootY = .95, rigKey = '';
+let mode = 'hybrid';
+
+function rebuildSkeleton(parents, customBR) {
+  const key = parents.join(',');
+  if (key === rigKey) return;
+  rigKey = key;
+  [clayLimbs, clayJoints, rigBones, rigJoints].forEach(m => m && (figure.remove(m), m.dispose()));
+  PARENTS = parents; N = parents.length; S = N * 3;
+  BONES = parents.map((p, i) => [p, i]).filter(b => b[0] >= 0 && b[0] < N);
+  BR = customBR || Array.from({ length: N }, (_, i) => i === 0 ? 0 : .042);
+  JR = new Float32Array(N);
+  BONES.forEach(([p, c]) => { JR[p] = Math.max(JR[p], BR[c]); JR[c] = Math.max(JR[c], BR[c]); });
+  if (customBR && N > 15) JR[15] = .11;
+  else for (let i = 0; i < N; i++) if (!JR[i]) JR[i] = .04;
+  clayLimbs = inst(geoLimb, clayMat, BONES.length);
+  clayJoints = inst(geoJClay, clayMat, N);
+  rigBones = inst(geoBone, boneMat, BONES.length, 10);
+  rigJoints = inst(geoJRig, jointMat, N, 11);
+  figure.add(clayLimbs, clayJoints, rigBones, rigJoints);
+  P = Array.from({ length: N }, () => new THREE.Vector3());
+  buf = new Float32Array(S);
+  clayLimbs.visible = clayJoints.visible = mode !== 'rig';
+  rigBones.visible = rigJoints.visible = mode !== 'clay';
+}
+
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _s = new THREE.Vector3(), _c = new THREE.Vector3(),
       _d = new THREE.Vector3(), _v = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0), Q0 = new THREE.Quaternion();
 function setPose(a) {
@@ -204,17 +227,18 @@ function setPose(a) {
     _d.subVectors(P[c], P[p]); const len = _d.length() || 1e-6;
     _q.setFromUnitVectors(UP, _d.multiplyScalar(1 / len)); _c.addVectors(P[p], P[c]).multiplyScalar(.5);
     clayLimbs.setMatrixAt(k, _m.compose(_c, _q, _s.set(BR[c], len, BR[c])));
-    rigBones.setMatrixAt(k, _m.compose(_c, _q, _s.set(.011, len, .011)));
+    rigBones.setMatrixAt(k, _m.compose(_c, _q, _s.set(.009, len, .009)));
   });
   for (let i = 0; i < N; i++) {
     clayJoints.setMatrixAt(i, _m.compose(P[i], Q0, _s.setScalar(JR[i])));
-    rigJoints.setMatrixAt(i, _m.compose(P[i], Q0, _s.setScalar(i ? .021 : .03)));
+    rigJoints.setMatrixAt(i, _m.compose(P[i], Q0, _s.setScalar(i ? .018 : .026)));
   }
   clayLimbs.instanceMatrix.needsUpdate = clayJoints.instanceMatrix.needsUpdate =
   rigBones.instanceMatrix.needsUpdate = rigJoints.instanceMatrix.needsUpdate = true;
-  blob.position.set(P[0].x, .003, P[0].z); const h = Math.max(0, P[0].y - .95); blob.scale.setScalar(1 + h);
+  blob.position.set(P[0].x, .003, P[0].z); const h = Math.max(0, P[0].y - baseRootY); blob.scale.setScalar(1 + h);
   blob.material.opacity = 1 / (1 + h * 3);
 }
+rebuildSkeleton(DEFAULT_PARENTS, DEFAULT_BR);
 setPose(REST);
 
 /* ───────── render loop (only runs while something changes) ───────── */
@@ -240,7 +264,6 @@ addEventListener('resize', resize); resize();
 
 /* ───────── clip / timeline ───────── */
 let clip = null, t = 0, playing = false, loop = true, imported = null;
-const buf = new Float32Array(S);
 const scrub = $('#scrub');
 function applyTime() {
   if (!clip) return;
@@ -269,16 +292,19 @@ $('#loop').onclick = e => { loop = !loop; e.currentTarget.classList.toggle('on',
 scrub.oninput = () => { if (!clip) return; setPlaying(false); t = +scrub.value / clip.fps; applyTime(); requestRender(); };
 
 function loadJoints(j) {
+  const parents = Array.isArray(j.parents) && j.parents.length ? j.parents : DEFAULT_PARENTS;
+  const isDefault = parents.length === DEFAULT_PARENTS.length && parents.every((v, i) => v === DEFAULT_PARENTS[i]);
+  rebuildSkeleton(parents, isDefault ? DEFAULT_BR : null);
   const data = Float32Array.from(Array.isArray(j.joints) ? j.joints.flat(2) : []);
   const frames = data.length / S;
   if (!frames || frames % 1) throw new Error(`expected [T][${N}][3] joints`);
   clearImported();
-  const fps = j.fps || 20;
+  baseRootY = data[1] || .95;
+  const fps = j.fps || 30;
   setClip({ kind: 'joints', fps, frames, duration: frames / fps, data });
 }
 
 /* ───────── view modes ───────── */
-let mode = 'hybrid';
 function setMode(m) {
   mode = m;
   document.querySelectorAll('#mode button').forEach(b => b.classList.toggle('on', b.dataset.m === m));
